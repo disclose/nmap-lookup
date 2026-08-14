@@ -6,7 +6,7 @@
 ### Enrich Nmap targets with **ownership and responsible disclosure routes**. Powered by [lookup.disclose.io](https://lookup.disclose.io).
 
 <p>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/disclose/nmap-lookup?color=5B3AB6&label=license" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Nmap%20%2B%20MIT-5B3AB6" alt="Nmap and MIT licenses"></a>
   <a href="https://lookup.disclose.io"><img src="https://img.shields.io/badge/lookup.disclose.io-live-5B3AB6" alt="lookup.disclose.io live"></a>
   <a href="https://nmap.org/book/man-nse.html"><img src="https://img.shields.io/badge/for-Nmap-5B3AB6" alt="For Nmap"></a>
   <a href="https://github.com/disclose/nmap-lookup/issues"><img src="https://img.shields.io/badge/issues%20%26%20PRs-welcome-5B3AB6" alt="Issues and pull requests welcome"></a>
@@ -33,7 +33,7 @@ it does not probe the target service or submit vulnerability reports.
 - Surfaces first-party, platform, and coordinator disclosure routes.
 - Produces readable terminal output and structured Nmap XML fields.
 - Bounds requests, response size, contact count, and untrusted output fields.
-- Skips private targets and is not part of Nmap's default script set.
+- Skips non-public targets and is not part of Nmap's default script set.
 
 ## Architecture
 
@@ -47,9 +47,9 @@ nmap-lookup/
 
 | Concern | Implementation |
 | --- | --- |
-| Target selection | `hostrule` rejects private addresses; `input` selects hostname or IP |
+| Target selection | `hostrule` rejects private and special-use addresses; `input` selects hostname or IP |
 | API boundary | HTTPS POST to `lookup.disclose.io/api/lookup` by default |
-| Credential safety | API keys require HTTPS, except for loopback test endpoints |
+| Endpoint safety | Overrides are restricted to literal loopback addresses for local tests |
 | Output safety | API fields are single-line, length-bounded, and type-checked |
 | Scan safety | Global lookup cap, timeout, response-size limit, and no target-service requests |
 
@@ -112,36 +112,26 @@ All arguments use the `lookup-disclose.` prefix.
 
 | Argument | Default | Description |
 | --- | --- | --- |
-| `endpoint` | `https://lookup.disclose.io/api/lookup` | Lookup API URL; HTTP is allowed only for loopback development |
-| `apikey` | unset | Optional API key sent as `X-API-Key`; never included in script output |
+| `endpoint` | `https://lookup.disclose.io/api/lookup` | Lookup API URL; overrides are limited to literal loopback addresses |
 | `input` | `target` | `target` prefers the supplied hostname; `ip` always uses the resolved address |
 | `max-contacts` | `3` | Reporting routes shown per host, from 1 to 20 |
 | `max-lookups` | `50` | External requests across the scan, from 1 to 1000 |
 | `timeout` | `15000` | HTTP timeout in milliseconds, from 1000 to 60000 |
 
-For an API key, prefer an ignored argument file over shell history:
-
-```text
-# lookup-disclose.args
-lookup-disclose.apikey=YOUR_API_KEY
-```
-
-```bash
-nmap -Pn -sn --script ./scripts/lookup-disclose.nse \
-  --script-args-file ./lookup-disclose.args example.com
-```
-
-Do not use `--script-trace` when passing a key. Custom endpoints cannot include
+The NSE integration intentionally does not accept API keys because Nmap's
+current HTTPS client does not authenticate remote certificates. Custom
+endpoints are restricted to literal loopback addresses and cannot include
 userinfo, a query string, or a fragment. Responses are capped at 256 KiB and
 displayed fields are sanitized and bounded.
 
 ## Privacy and safety
 
 This is an `external` NSE script: it sends the chosen public hostname or IP
-address to lookup.disclose.io. Private addresses are skipped. The script makes
-no request to the scanned service beyond whatever scan the operator separately
-requested from Nmap. Review your authorization, the target's current program
-scope, and the returned reporting instructions before acting on results.
+address to lookup.disclose.io. Private and IANA special-use addresses are
+skipped. The script makes no request to the scanned service beyond whatever
+scan the operator separately requested from Nmap. Review your authorization,
+the target's current program scope, and the returned reporting instructions
+before acting on results.
 
 ## Development
 
@@ -156,6 +146,14 @@ skipped when Nmap is unavailable; continuous integration installs Nmap first.
 This repository is a standalone integration. Inclusion in the upstream Nmap
 script library would require a separate review and submission.
 
+## Upstream Nmap submission
+
+Nmap requires contributed scripts to include structured output, complete
+NSEDoc examples, and an accepted script license. The NSE file uses Nmap's
+standard script license under the project's contribution grant. Supporting
+repository content remains MIT licensed.
+
 ## License
 
-[MIT](LICENSE) © 2026 disclose.io
+The NSE script is licensed under [Nmap's standard terms](https://nmap.org/book/man-legal.html).
+All other repository content is [MIT licensed](LICENSE) © 2026 disclose.io.

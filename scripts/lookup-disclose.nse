@@ -11,22 +11,20 @@ Looks up the likely owner of a scanned host and its responsible vulnerability-
 disclosure routes using lookup.disclose.io.
 
 The script sends the selected target hostname or IP address to an external
-service. It skips private addresses, makes no requests to the scanned service,
-and is not included in Nmap's default script set. Confirm reporting scope and
-current program instructions before submitting a vulnerability report.
+service. It skips non-public addresses, makes no requests to the scanned
+service, and is not included in Nmap's default script set. Confirm reporting
+scope and current program instructions before submitting a vulnerability
+report.
 ]]
 
 ---
 -- @usage
--- nmap -Pn -sn --script ./scripts/lookup-disclose.nse example.com
--- nmap -sV --script ./scripts/lookup-disclose.nse 1.1.1.1
--- nmap -Pn -sn --script ./scripts/lookup-disclose.nse \
---   --script-args-file ./lookup-disclose.args example.com
+-- nmap -Pn -sn --script lookup-disclose example.com
+-- nmap -sV --script lookup-disclose 1.1.1.1
 --
 -- @args lookup-disclose.endpoint Lookup API URL. Defaults to
---       <code>https://lookup.disclose.io/api/lookup</code>.
--- @args lookup-disclose.apikey Optional lookup.disclose.io API key. Sent in
---       the <code>X-API-Key</code> header and never included in script output.
+--       <code>https://lookup.disclose.io/api/lookup</code>. Overrides are
+--       restricted to literal loopback addresses for local development.
 -- @args lookup-disclose.input Input selection: <code>target</code> prefers the
 --       hostname supplied to Nmap and falls back to the IP; <code>ip</code>
 --       always uses the resolved IP. Defaults to <code>target</code>.
@@ -47,16 +45,32 @@ current program instructions before submitting a vulnerability report.
 -- |   attribution_confidence: high
 -- |   route: First-party security reporting route found.
 -- |   reporting_routes:
--- |     https://example.com/.well-known/security.txt [security_txt, first_party, verified]
+-- |     https://example.com/.well-known/security.txt
+-- |       [security_txt, first_party, verified]
 -- |     security@example.com [email, first_party, verified]
 -- |   request_id: req_...
 -- |_  source: https://lookup.disclose.io
+--
+-- @xmloutput
+-- <elem key="input">example.com</elem>
+-- <elem key="status">complete</elem>
+-- <elem key="asset_type">domain</elem>
+-- <elem key="organization">Example Corporation</elem>
+-- <elem key="attribution_confidence">high</elem>
+-- <elem key="route">First-party security reporting route found.</elem>
+-- <table key="reporting_routes">
+--   <elem>security@example.com [email, first_party, verified]</elem>
+-- </table>
+-- <elem key="request_id">req_...</elem>
+-- <elem key="source">https://lookup.disclose.io</elem>
 
 author = "disclose.io"
-license = "MIT"
+license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
 categories = {"discovery", "external", "safe"}
 
 local DEFAULT_ENDPOINT = "https://lookup.disclose.io/api/lookup"
+local DEFAULT_HOST = "lookup.disclose.io"
+local DEFAULT_PATH = "/api/lookup"
 local DEFAULT_MAX_CONTACTS = 3
 local DEFAULT_MAX_LOOKUPS = 50
 local DEFAULT_TIMEOUT = 15000
@@ -64,13 +78,41 @@ local MAX_RESPONSE_BYTES = 262144
 local MAX_OUTPUT_FIELD_BYTES = 512
 local MAX_ERROR_BYTES = 256
 
+-- ipOps.isPrivate omits some IANA special-purpose ranges. These additions
+-- make the external-service boundary fail closed for non-public targets.
+local IPV4_NON_PUBLIC_RANGES = {
+  "0.0.0.0/8",
+  "100.64.0.0/10",
+  "192.88.99.0/24",
+  "224.0.0.0/4",
+}
+local IPV6_NON_PUBLIC_RANGES = {
+  "::ffff:0:0/96",
+  "64:ff9b:1::/48",
+  "100::/64",
+  "100:0:0:1::/64",
+  "2001::/23",
+  "2001:db8::/32",
+  "2002::/16",
+  "3fff::/20",
+  "5f00::/16",
+  "ff00::/8",
+}
+
 local function single_line(value, maximum_bytes)
   local value_type = type(value)
-  if value_type ~= "string" and value_type ~= "number" and value_type ~= "boolean" then
+  if value_type ~= "string"
+    and value_type ~= "number"
+    and value_type ~= "boolean"
+  then
     return nil
   end
 
-  local text = tostring(value):gsub("%c", " "):gsub("%s+", " ")
+  local text = tostring(value)
+    :gsub("\194[\128-\159]", " ")
+    :gsub("\226\128[\168\169]", " ")
+    :gsub("%c", " ")
+    :gsub("%s+", " ")
   text = text:match("^%s*(.-)%s*$")
   if text == "" then
     return nil
@@ -145,9 +187,9 @@ local function parse_endpoint(raw_endpoint)
 
   local path = parsed.path
   if not path or path == "" then
-    path = "/api/lookup"
+    path = DEFAULT_PATH
   end
-  if path:sub(1, 1) ~= "/" or path:find("%c") then
+  if path:sub(1, 1) ~= "/" or path:find("[%c%s]") then
     return nil, "lookup-disclose.endpoint contains an invalid path"
   end
   local port_number = parsed.port or url.get_default_port(parsed.scheme)
@@ -197,16 +239,28 @@ end
 
 local function is_loopback_endpoint(host)
   local normalized = host:lower():gsub("^%[(.*)%]$", "%1")
-  return normalized == "localhost"
-    or normalized == "::1"
-    or normalized:match("^127%.") ~= nil
+  return normalized == "127.0.0.1" or normalized == "::1"
+end
+
+local function is_production_endpoint(endpoint)
+  return endpoint.scheme == "https"
+    and endpoint.host:lower() == DEFAULT_HOST
+    and endpoint.port.number == 443
+    and endpoint.path == DEFAULT_PATH
 end
 
 local function api_request(input)
-  local raw_endpoint = stdnse.get_script_args(SCRIPT_NAME .. ".endpoint") or DEFAULT_ENDPOINT
+  local raw_endpoint = stdnse.get_script_args(SCRIPT_NAME .. ".endpoint")
+    or DEFAULT_ENDPOINT
   local endpoint, endpoint_error = parse_endpoint(raw_endpoint)
   if not endpoint then
     return nil, endpoint_error
+  end
+  if not is_production_endpoint(endpoint)
+    and not is_loopback_endpoint(endpoint.host)
+  then
+    return nil, "lookup-disclose.endpoint must use the default API "
+      .. "or a literal loopback address"
   end
 
   local headers = {
@@ -214,17 +268,6 @@ local function api_request(input)
     ["Content-Type"] = "application/json",
     ["User-Agent"] = "lookup-disclose-nmap/1.0",
   }
-  local api_key = stdnse.get_script_args(SCRIPT_NAME .. ".apikey")
-  if api_key ~= nil and type(api_key) ~= "string" then
-    return nil, "lookup-disclose.apikey must be a string"
-  end
-  if api_key and api_key ~= "" then
-    if endpoint.scheme ~= "https" and not is_loopback_endpoint(endpoint.host) then
-      return nil, "refusing to send an API key to a non-loopback plaintext endpoint"
-    end
-    headers["X-API-Key"] = api_key
-  end
-
   local timeout = bounded_number(
     stdnse.get_script_args(SCRIPT_NAME .. ".timeout"),
     DEFAULT_TIMEOUT,
@@ -243,6 +286,7 @@ local function api_request(input)
       redirect_ok = false,
       scheme = endpoint.scheme,
       timeout = timeout,
+      truncated_ok = true,
     },
     nil,
     json.generate({ input = input })
@@ -253,7 +297,8 @@ local function api_request(input)
   end
 
   if response.truncated then
-    return nil, "lookup API response exceeded " .. tostring(MAX_RESPONSE_BYTES) .. " bytes"
+    return nil, "lookup API response exceeded "
+      .. tostring(MAX_RESPONSE_BYTES) .. " bytes"
   end
 
   local parsed_ok, body = json.parse(response.body or "")
@@ -271,6 +316,31 @@ local function api_request(input)
     return nil, "lookup API returned invalid JSON"
   end
   return body
+end
+
+local function is_public_address(address)
+  local is_private, private_error = ipOps.isPrivate(address)
+  if is_private == nil then
+    return nil, private_error
+  end
+  if is_private then
+    return false
+  end
+
+  local ranges = IPV4_NON_PUBLIC_RANGES
+  if address:find(":", 1, true) then
+    ranges = IPV6_NON_PUBLIC_RANGES
+  end
+  for _, range in ipairs(ranges) do
+    local in_range, range_error = ipOps.ip_in_range(address, range)
+    if in_range == nil then
+      return nil, range_error
+    end
+    if in_range then
+      return false
+    end
+  end
+  return true
 end
 
 local function route_text(contact)
@@ -309,14 +379,23 @@ local function format_result(body, input)
 
   local attribution = body.attribution
   if type(attribution) == "table" then
-    output.organization = single_line(attribution.organization, MAX_OUTPUT_FIELD_BYTES)
-    output.parent_company = single_line(attribution.parentCompany, MAX_OUTPUT_FIELD_BYTES)
+    output.organization = single_line(
+      attribution.organization,
+      MAX_OUTPUT_FIELD_BYTES
+    )
+    output.parent_company = single_line(
+      attribution.parentCompany,
+      MAX_OUTPUT_FIELD_BYTES
+    )
     output.jurisdiction = single_line(attribution.jurisdiction, 64)
     output.attribution_confidence = single_line(attribution.confidence, 32)
   end
 
   if type(body.routeSummary) == "table" then
-    output.route = single_line(body.routeSummary.headline, MAX_OUTPUT_FIELD_BYTES)
+    output.route = single_line(
+      body.routeSummary.headline,
+      MAX_OUTPUT_FIELD_BYTES
+    )
   end
 
   local max_contacts = bounded_number(
@@ -345,9 +424,9 @@ local function format_result(body, input)
   end
 
   if body.hasErrors == true then
-    output.warning = "One or more attribution sources failed during resolution"
+    output.warning = "Some attribution sources failed during resolution"
   elseif body.status == "partial" then
-    output.warning = "No owner-qualified strong route was found; treat these routes as leads"
+    output.warning = "No strong owner-qualified route; treat routes as leads"
   elseif body.status == "failed" then
     output.warning = "No reporting route was found"
   end
@@ -357,12 +436,16 @@ local function format_result(body, input)
 end
 
 hostrule = function(host)
-  local is_private, private_error = ipOps.isPrivate(host.ip)
-  if is_private == nil then
-    stdnse.debug1("lookup-disclose could not classify %s: %s", host.ip, private_error)
+  local is_public, public_error = is_public_address(host.ip)
+  if is_public == nil then
+    stdnse.debug1(
+      "lookup-disclose could not classify %s: %s",
+      host.ip,
+      public_error
+    )
     return false
   end
-  return not is_private
+  return is_public
 end
 
 action = function(host)
@@ -390,8 +473,8 @@ action = function(host)
   if not reserved then
     input_mutex "done"
     if report_limit then
-      return "SKIPPED: scan-wide lookup limit reached (lookup-disclose.max-lookups="
-        .. tostring(max_lookups) .. ")"
+      return "SKIPPED: scan-wide lookup limit reached "
+        .. "(lookup-disclose.max-lookups=" .. tostring(max_lookups) .. ")"
     end
     return nil
   end

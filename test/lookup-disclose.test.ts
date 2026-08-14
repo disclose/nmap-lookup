@@ -76,10 +76,10 @@ beforeAll(async () => {
     port,
     async fetch(request) {
       requestCount += 1;
-      if (request.headers.get('x-api-key') !== 'dio_test_secret') {
+      if (request.headers.has('x-api-key')) {
         return Response.json(
-          { status: 'error', errorMessage: 'Missing test API key' },
-          { status: 401 },
+          { errorMessage: 'Unexpected API key' },
+          { status: 400 },
         );
       }
       const url = new URL(request.url);
@@ -101,7 +101,8 @@ beforeAll(async () => {
       const body = await request.json() as { input: string };
       const response = lookupResponse(body.input);
       if (url.pathname === '/hostile-output') {
-        response.attribution.organization = 'Example Networks\n|_ forged: true';
+        response.attribution.organization =
+          'Example Networks\n|_ forged: true\u2028line-separator\u0085next-line';
         response.routeSummary.headline = 'r'.repeat(2_000);
         response.contacts[0]!.value = 'security@example.com\r\n|_ injected: true';
       }
@@ -127,7 +128,6 @@ async function runNmap(options: RunOptions = {}) {
     ?? `http://127.0.0.1:${server.port}${options.path ?? '/api/lookup'}`;
   const scriptArgs = [
     `lookup-disclose.endpoint=${endpoint}`,
-    'lookup-disclose.apikey=dio_test_secret',
     'lookup-disclose.max-contacts=2',
     ...(options.extraArgs ?? []),
   ];
@@ -168,14 +168,16 @@ describeWithNmap('lookup-disclose NSE script', () => {
     expect(result.stdout).not.toContain('https://cert.example/report');
     expect(result.stdout).toContain('routes_omitted: 1');
     expect(result.stdout).toContain('request_id: req_nmap_test');
-    expect(result.stdout).not.toContain('dio_test_secret');
+    expect(result.stdout).not.toContain('Unexpected API key');
   }, 20_000);
 
   test('surfaces a structured API error without exposing response internals', async () => {
     const result = await runNmap({ path: '/rate-limited' });
 
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('ERROR: lookup API returned HTTP 429: Try again later |_ forged: true');
+    expect(result.stdout).toContain(
+      'ERROR: lookup API returned HTTP 429: Try again later |_ forged: true',
+    );
     expect(result.stdout).not.toContain('\n|_ forged: true');
   }, 20_000);
 
@@ -186,12 +188,23 @@ describeWithNmap('lookup-disclose NSE script', () => {
     expect(result.stdout).toContain('<script id="lookup-disclose"');
     expect(result.stdout).toContain('<elem key="organization">Example Networks</elem>');
     expect(result.stdout).toContain('<table key="reporting_routes">');
-    expect(result.stdout).toContain('<elem>security@example.com [email, first_party, verified]</elem>');
+    expect(result.stdout).toContain(
+      '<elem>security@example.com [email, first_party, verified]</elem>',
+    );
   }, 20_000);
 
   test('does not send private targets to the lookup API', async () => {
     const requestsBeforeScan = requestCount;
     const result = await runNmap({ targets: ['127.0.0.1'] });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).not.toContain('lookup-disclose:');
+    expect(requestCount).toBe(requestsBeforeScan);
+  }, 20_000);
+
+  test('does not send special-use targets to the lookup API', async () => {
+    const requestsBeforeScan = requestCount;
+    const result = await runNmap({ targets: ['100.64.0.1'] });
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout).not.toContain('lookup-disclose:');
@@ -206,6 +219,8 @@ describeWithNmap('lookup-disclose NSE script', () => {
     expect(result.stdout).toContain('security@example.com |_ injected: true');
     expect(result.stdout).not.toContain('\n|_ forged: true');
     expect(result.stdout).not.toContain('\n|_ injected: true');
+    expect(result.stdout).not.toContain('\u2028');
+    expect(result.stdout).not.toContain('\u0085');
     expect(result.stdout).not.toContain('r'.repeat(600));
     expect(result.stdout.length).toBeLessThan(5_000);
   }, 20_000);
@@ -222,13 +237,27 @@ describeWithNmap('lookup-disclose NSE script', () => {
     expect(result.stdout.match(/SKIPPED: scan-wide lookup limit reached/g)?.length).toBe(1);
   }, 20_000);
 
-  test('rejects API keys on non-loopback plaintext endpoints before connecting', async () => {
+  test('rejects non-loopback endpoint overrides before connecting', async () => {
     const requestsBeforeScan = requestCount;
     const result = await runNmap({ endpoint: 'http://example.com/api/lookup' });
 
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('ERROR: refusing to send an API key to a non-loopback plaintext endpoint');
-    expect(result.stdout).not.toContain('dio_test_secret');
+    expect(result.stdout).toContain(
+      'ERROR: lookup-disclose.endpoint must use the default API or a literal loopback address',
+    );
+    expect(requestCount).toBe(requestsBeforeScan);
+  }, 20_000);
+
+  test('rejects 127-prefixed DNS names before connecting', async () => {
+    const requestsBeforeScan = requestCount;
+    const result = await runNmap({
+      endpoint: 'http://127.attacker.example/api/lookup',
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain(
+      'ERROR: lookup-disclose.endpoint must use the default API or a literal loopback address',
+    );
     expect(requestCount).toBe(requestsBeforeScan);
   }, 20_000);
 
@@ -238,7 +267,9 @@ describeWithNmap('lookup-disclose NSE script', () => {
     const result = await runNmap({ endpoint });
 
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('ERROR: lookup-disclose.endpoint must not contain a query string');
+    expect(result.stdout).toContain(
+      'ERROR: lookup-disclose.endpoint must not contain a query string',
+    );
     expect(requestCount).toBe(requestsBeforeScan);
   }, 20_000);
 
@@ -249,7 +280,7 @@ describeWithNmap('lookup-disclose NSE script', () => {
     expect(malformed.exitCode).toBe(0);
     expect(malformed.stdout).toContain('ERROR: lookup API returned invalid JSON');
     expect(oversized.exitCode).toBe(0);
-    expect(oversized.stdout).toContain('ERROR:');
+    expect(oversized.stdout).toContain('ERROR: lookup API response exceeded 262144 bytes');
     expect(oversized.stdout).not.toContain('x'.repeat(1_000));
     expect(oversized.stdout.length).toBeLessThan(5_000);
   }, 20_000);

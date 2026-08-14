@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Enrich Nmap targets with ownership and responsible disclosure routes via lookup.disclose.io",
   "author": "disclose.io <hello@disclose.io>",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "scripts": {
