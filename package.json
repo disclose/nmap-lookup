@@ -1,0 +1,13 @@
+{
+  "name": "nmap-lookup",
+  "version": "0.1.0",
+  "description": "Enrich Nmap targets with ownership and responsible disclosure routes via lookup.disclose.io",
+  "author": "disclose.io <hello@disclose.io>",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "check": "nmap --script-help ./scripts/lookup-disclose.nse && bun test"
+  }
+}
